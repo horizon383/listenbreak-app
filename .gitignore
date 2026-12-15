@@ -1,0 +1,15 @@
+build/
+debug.keystore
+*.keystore
+*.jks
+*.apk
+*.aab
+.idea/
+.gradle/
+.vscode/
+.DS_Store
+导出/
+dist/
+release/
+*.zip
+*.tar.gz
