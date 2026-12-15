@@ -4,8 +4,6 @@
 
 听歇是一个本地运行的 Android 听歌休息提醒器：它通过系统媒体会话判断你正在听什么、是否在播放，累计本轮听歌时长；达到设定阈值后，等当前这首唱完再提醒你休息。它会按媒体音量估算声剂量（参考 WHO-ITU H.870），显示今天的参考额度和本周总额度，并记录耳机/外放时长与提醒次数。
 
-![听歇概览页](docs/screenshot.jpg)
-
 ## 功能
 
 - **听歌休息提醒**：默认听满 40 分钟进入「待提醒」，这首播完 / 切歌 / 换播放器时提醒；待提醒状态下单曲超过 10 分钟先轻提醒。
@@ -80,7 +78,7 @@ KEYSTORE_PASS=... KEY_PASS=... ./build.sh
 java/com/dsh/listenbreak/   源码（无第三方 AndroidX 依赖）
 res/                        图标、颜色、主题等资源
 tests/CoreTest.java         不依赖 Android 的 JVM 单测
-docs/                       界面截图和历史设计记录
+docs/                       历史设计记录
 build.sh                    手工构建脚本
 LICENSE                     GPL-3.0 许可全文
 CHANGELOG.md                更新记录
