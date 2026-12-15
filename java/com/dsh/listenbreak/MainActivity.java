@@ -840,7 +840,7 @@ public class MainActivity extends Activity {
                 + "NIOSH：85 dBA 每天 8 小时，每 +3 dB 安全时长减半。"), m(0, 8, 0, 0));
         p.addView(sci, m(0, 0, 0, 12));
 
-        TextView ver = ui.t("听歇 0.4.1 · 测试版 · 本地构建，不联网", 12f, ui.faint, false);
+        TextView ver = ui.t("听歇 0.4.1 · 本地构建，不联网", 12f, ui.faint, false);
         ver.setGravity(Gravity.CENTER_HORIZONTAL);
         p.addView(ver, m(0, 8, 0, 0));
 
