@@ -9,6 +9,7 @@ import android.media.session.MediaController;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
@@ -48,20 +49,24 @@ public class Engine {
     }
 
     final Context ctx;
-    private final Handler h = new Handler(Looper.getMainLooper());
+    /** 计时线程：tick 里的媒体会话 / 音量 / 设备查询都是 binder 调用，放到后台线程避免卡界面。 */
+    private HandlerThread tickThread;
+    private Handler tickHandler;
     private MediaSessionManager msm;
     private final List<MediaController> sessions = new ArrayList<>();
     private boolean listenerRegistered;
-    private boolean started;
+    private volatile boolean started;
     private long lastRefresh;
 
     // 本轮 / 今日
-    long sessionMs, trackMs, dayHp, daySp, dayRem;
-    double dayDose;
+    volatile long sessionMs, trackMs, dayHp, daySp, dayRem;
+    volatile double dayDose;
     long dayVolSum, dayVolMs;
     String day;
-    String curPkg = "", curTitle = "", curArtist = "";
-    boolean armed, longWarned, lastPlaying;
+    volatile String curPkg = "", curTitle = "", curArtist = "";
+    volatile boolean armed, longWarned, lastPlaying;
+    /** 只有数据真正变了才落盘，避免空闲时每 15 秒白白序列化整份历史。 */
+    private boolean sessDirty, dayDirty;
 
     private long pausedSince, lastStrongAt, lastWeakAt, resetAt, lastTick, lastFlush;
     private long pendingEndAt, lastTrackPlayedMs;
@@ -78,9 +83,11 @@ public class Engine {
             new MediaSessionManager.OnActiveSessionsChangedListener() {
                 @Override
                 public void onActiveSessionsChanged(List<MediaController> controllers) {
-                    sessions.clear();
-                    if (controllers != null) sessions.addAll(controllers);
-                    lastRefresh = SystemClock.elapsedRealtime();
+                    synchronized (Engine.this) {
+                        sessions.clear();
+                        if (controllers != null) sessions.addAll(controllers);
+                        lastRefresh = SystemClock.elapsedRealtime();
+                    }
                 }
             };
 
@@ -94,7 +101,8 @@ public class Engine {
                 Log.w(TAG, "tick failed", t);
                 Diagnostics.add("tick 异常：" + t);
             }
-            if (started) h.postDelayed(this, 1000L);
+            Handler h = tickHandler;
+            if (started && h != null) h.postDelayed(this, 1000L);
         }
     };
 
@@ -113,16 +121,23 @@ public class Engine {
         started = true;
         loadToday();
         restoreSession();
+        sessDirty = false;
+        dayDirty = false;
         lastTick = SystemClock.elapsedRealtime();
         attachSessions();
-        h.removeCallbacks(ticker);
-        h.postDelayed(ticker, 300L);
+        if (tickThread == null) {
+            tickThread = new HandlerThread("listenbreak-engine");
+            tickThread.start();
+            tickHandler = new Handler(tickThread.getLooper());
+        }
+        tickHandler.removeCallbacks(ticker);
+        tickHandler.postDelayed(ticker, 300L);
         Diagnostics.add("引擎启动，会话数=" + sessions.size());
     }
 
     public synchronized void stop() {
         started = false;
-        h.removeCallbacks(ticker);
+        if (tickHandler != null) tickHandler.removeCallbacks(ticker);
         if (restEnd > 0) {
             restEnd = 0;
             Reminders.cancelRest(ctx);
@@ -192,10 +207,9 @@ public class Engine {
         return best;
     }
 
-    private static String meta(MediaController mc, String key) {
+    private static String meta(MediaMetadata m, String key) {
+        if (m == null) return "";
         try {
-            MediaMetadata m = mc.getMetadata();
-            if (m == null) return "";
             String s = m.getString(key);
             return s == null ? "" : s;
         } catch (Throwable t) {
@@ -224,7 +238,7 @@ public class Engine {
         return Prefs.getInt(ctx, Prefs.K_COOLDOWN, Prefs.DEF_COOLDOWN);
     }
 
-    private void tick() {
+    private synchronized void tick() {
         long nowE = SystemClock.elapsedRealtime();
         long nowW = System.currentTimeMillis();
         rollDay(nowW);
@@ -236,9 +250,9 @@ public class Engine {
         }
         if (resetAt > 0L && nowE >= resetAt) resetRound();
 
+        // pickPlaying 只返回正在播放的会话，不再重复读一次 PlaybackState。
         MediaController mc = pickPlaying();
-        PlaybackState ps = mc == null ? null : mc.getPlaybackState();
-        boolean playing = ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
+        boolean playing = mc != null;
 
         long dt = Logic.capDt(nowE - lastTick, MAX_DT_MS);
         lastTick = nowE;
@@ -246,14 +260,20 @@ public class Engine {
         if (playing) {
             pendingEndAt = 0L;
             String pkg = mc.getPackageName();
-            String title = meta(mc, MediaMetadata.METADATA_KEY_TITLE);
-            String artist = meta(mc, MediaMetadata.METADATA_KEY_ARTIST);
+            MediaMetadata md = null;
+            try {
+                md = mc.getMetadata();
+            } catch (Throwable ignored) {
+            }
+            String title = meta(md, MediaMetadata.METADATA_KEY_TITLE);
+            String artist = meta(md, MediaMetadata.METADATA_KEY_ARTIST);
             String key = pkg + "|" + title + "|" + artist;
 
             if (lastPlaying && lastKey != null && !lastKey.equals(key)) {
                 endTrack(nowE, lastTrackPlayedMs);
                 trackMs = 0L;
                 longWarned = false;
+                sessDirty = true;
             }
             if (lastPlaying) {
                 sessionMs += dt;
@@ -265,7 +285,10 @@ public class Engine {
                 } else {
                     daySp += dt;
                 }
+                sessDirty = true;
+                dayDirty = true;
             }
+            if (!lastPlaying || !key.equals(lastKey == null ? "" : lastKey)) sessDirty = true;
             lastPlaying = true;
             pausedSince = 0L;
             lastKey = key;
@@ -287,6 +310,7 @@ public class Engine {
             if (lastPlaying) {
                 lastPlaying = false;
                 pausedSince = nowE;
+                sessDirty = true;
                 int grace = Prefs.getInt(ctx, Prefs.K_GRACE_SEC, Prefs.DEF_GRACE);
                 pendingEndAt = nowE + Math.max(0, grace) * 1000L;
             } else if (Logic.graceOver(nowE, pendingEndAt)) {
@@ -311,6 +335,7 @@ public class Engine {
     private void checkThresholds(long nowE) {
         if (!armed && sessionMs >= triggerMs()) {
             armed = true;
+            sessDirty = true;
             Diagnostics.add("进入待提醒（" + (sessionMs / 1000L) + "s）");
         }
         if (armed && !longWarned && trackMs >= longTrackMs()
@@ -318,6 +343,7 @@ public class Engine {
                 && Logic.cooldownOk(nowE, lastWeakAt, coolSec())) {
             longWarned = true;
             lastWeakAt = nowE;
+            sessDirty = true;
             flushNow();
             Reminders.weakTrack(ctx, this);
             Diagnostics.add("长曲弱提醒");
@@ -345,13 +371,16 @@ public class Engine {
             Diagnostics.add("贪睡中，跳过");
             lastStrongAt = nowE;
             resetAt = nowE + cool * 1000L;
+            sessDirty = true;
             flushNow();
             return;
         }
         lastStrongAt = nowE;
         resetAt = nowE + cool * 1000L;
+        sessDirty = true;
         if (Prefs.getBool(ctx, Prefs.K_STRONG, true)) {
             dayRem += 1L;
+            dayDirty = true;
             Reminders.strong(ctx, this);
             restEnd = nowE + REST_MIN_MS;
             lastRestUpdate = 0L;
@@ -377,6 +406,8 @@ public class Engine {
             Reminders.cancelRest(ctx);
         }
         lastTick = SystemClock.elapsedRealtime();
+        sessDirty = true;
+        dayDirty = true;
         flushNow();
         Diagnostics.add("本轮清零");
     }
@@ -547,7 +578,10 @@ public class Engine {
     private void rollDay(long nowW) {
         String k = Prefs.dayKey(nowW);
         if (k.equals(day)) return;
-        flushDay();
+        if (dayDirty) {
+            flushDay();
+            dayDirty = false;
+        }
         day = k;
         JSONObject hist = Prefs.history(ctx);
         long[] d = Prefs.dayStats(hist, day);
@@ -563,47 +597,61 @@ public class Engine {
     }
 
     private void flushIfNeeded(long nowW) {
-        if (nowW - lastFlush >= 15000L) flushNow();
+        if ((sessDirty || dayDirty) && nowW - lastFlush >= 15000L) flushNow();
     }
 
-    public void flushNow() {
+    /** 把有变化的数据一次性写回：历史只序列化一次，会话状态合并成一次 apply。 */
+    public synchronized void flushNow() {
         lastFlush = System.currentTimeMillis();
-        flushDay();
-        Prefs.putLong(ctx, Prefs.K_SESS_MS, sessionMs);
-        Prefs.putLong(ctx, Prefs.K_SESS_AT, System.currentTimeMillis());
-        Prefs.putBool(ctx, Prefs.K_SESS_ARMED, armed);
+        if (dayDirty) {
+            flushDay();
+            dayDirty = false;
+        }
+        if (sessDirty) {
+            flushSession();
+            sessDirty = false;
+        }
+    }
+
+    private void flushSession() {
         long nowE = SystemClock.elapsedRealtime();
         long nowW = System.currentTimeMillis();
-        Prefs.putLong(ctx, Prefs.K_SESS_STRONG_WALL,
-                lastStrongAt > 0L ? nowW - (nowE - lastStrongAt) : 0L);
-        Prefs.putLong(ctx, Prefs.K_SESS_WEAK_WALL,
-                lastWeakAt > 0L ? nowW - (nowE - lastWeakAt) : 0L);
-        Prefs.putString(ctx, Prefs.K_SESS_KEY, lastKey == null ? "" : lastKey);
-        Prefs.putBool(ctx, Prefs.K_SESS_LONG_WARNED, longWarned);
+        Prefs.sp(ctx).edit()
+                .putLong(Prefs.K_SESS_MS, sessionMs)
+                .putLong(Prefs.K_SESS_AT, nowW)
+                .putBoolean(Prefs.K_SESS_ARMED, armed)
+                .putLong(Prefs.K_SESS_STRONG_WALL,
+                        lastStrongAt > 0L ? nowW - (nowE - lastStrongAt) : 0L)
+                .putLong(Prefs.K_SESS_WEAK_WALL,
+                        lastWeakAt > 0L ? nowW - (nowE - lastWeakAt) : 0L)
+                .putString(Prefs.K_SESS_KEY, lastKey == null ? "" : lastKey)
+                .putBoolean(Prefs.K_SESS_LONG_WARNED, longWarned)
+                .apply();
     }
 
     private void flushDay() {
-        try {
-            JSONObject hist = Prefs.history(ctx);
-            JSONObject o = hist.optJSONObject(day);
-            if (o == null) o = new JSONObject();
-            o.put("hp", dayHp);
-            o.put("sp", daySp);
-            o.put("rem", dayRem);
-            o.put("dose", Math.round(dayDose * 1e9) / 1e9);
-            o.put("volPct", dayVolMs > 0L ? dayVolSum / dayVolMs : 0L);
-            hist.put(day, o);
-            if (hist.length() > 120) {
-                List<String> keys = new ArrayList<>();
-                Iterator<String> it = hist.keys();
-                while (it.hasNext()) keys.add(it.next());
-                Collections.sort(keys);
-                for (int i = 0; i < keys.size() - 120; i++) hist.remove(keys.get(i));
+        final String dayKey = day;
+        boolean ok = Prefs.updateHistory(ctx, new Prefs.HistoryEdit() {
+            @Override
+            public void apply(JSONObject hist) throws Exception {
+                JSONObject o = hist.optJSONObject(dayKey);
+                if (o == null) o = new JSONObject();
+                o.put("hp", dayHp);
+                o.put("sp", daySp);
+                o.put("rem", dayRem);
+                o.put("dose", Math.round(dayDose * 1e9) / 1e9);
+                o.put("volPct", dayVolMs > 0L ? dayVolSum / dayVolMs : 0L);
+                hist.put(dayKey, o);
+                if (hist.length() > 120) {
+                    List<String> keys = new ArrayList<>();
+                    Iterator<String> it = hist.keys();
+                    while (it.hasNext()) keys.add(it.next());
+                    Collections.sort(keys);
+                    for (int i = 0; i < keys.size() - 120; i++) hist.remove(keys.get(i));
+                }
             }
-            Prefs.saveHistory(ctx, hist);
-        } catch (Throwable t) {
-            Log.w(TAG, "flush history", t);
-        }
+        });
+        if (!ok) Log.w(TAG, "flush history failed");
     }
 
     // ------------------------------------------------------------ 休息倒计时
@@ -626,7 +674,7 @@ public class Engine {
     // ------------------------------------------------------------ 对外数据
 
     /** {今日耳机ms, 今日外放ms, 今日提醒次数, 本轮累计ms, 本曲累计ms} */
-    public long[] snapshot() {
+    public synchronized long[] snapshot() {
         return new long[]{dayHp, daySp, dayRem, sessionMs, trackMs};
     }
 
@@ -639,22 +687,24 @@ public class Engine {
     }
 
     public String currentTrack() {
-        if (curTitle.length() == 0 && curArtist.length() == 0) return "";
-        if (curArtist.length() == 0) return curTitle;
-        if (curTitle.length() == 0) return curArtist;
-        return curTitle + " · " + curArtist;
+        String t = curTitle;
+        String a = curArtist;
+        if (t.length() == 0 && a.length() == 0) return "";
+        if (a.length() == 0) return t;
+        if (t.length() == 0) return a;
+        return t + " · " + a;
     }
 
     public String currentPackage() {
         return curPkg;
     }
 
-    public int volumePct() {
+    public synchronized int volumePct() {
         refreshVolume();
         return (int) lastVolPct;
     }
 
-    public int currentDb() {
+    public synchronized int currentDb() {
         refreshVolume();
         return (int) Math.round(DoseModel.dbFromVolume((int) lastVolIndex, (int) lastVolMax,
                 Prefs.getInt(ctx, Prefs.K_MAX_DB, Prefs.DEF_MAX_DB)));
@@ -665,7 +715,7 @@ public class Engine {
     }
 
     /** 本周（周一起）累计剂量，含今天实时值。 */
-    public double weekDose() {
+    public synchronized double weekDose() {
         long now = System.currentTimeMillis();
         if (weekCacheAt > 0L && now - weekCacheAt < 5000L) return weekCache;
         double sum = dayDose;
@@ -697,15 +747,15 @@ public class Engine {
         return SystemClock.elapsedRealtime() - lastTick;
     }
 
-    public int sessionsCount() {
+    public synchronized int sessionsCount() {
         return sessions.size();
     }
 
-    public void resetRoundNow() {
+    public synchronized void resetRoundNow() {
         resetRound();
     }
 
-    public void resetTodayNow() {
+    public synchronized void resetTodayNow() {
         dayHp = 0L;
         daySp = 0L;
         dayRem = 0L;
@@ -720,31 +770,35 @@ public class Engine {
                 .remove(Prefs.K_VOL_NAG_COUNT)
                 .apply();
         weekCacheAt = 0L;
+        dayDirty = true;
+        sessDirty = true;
         flushNow();
     }
 
     /** 手动记录的暴露（演唱会等），计入今日剂量，并在历史里留一条明细。 */
-    public void addManualExposure(int db, int minutes, String src) {
+    public synchronized void addManualExposure(final int db, final int minutes, final String src) {
         dayDose += DoseModel.dosePa2h(db, minutes * 60000L);
         weekCacheAt = 0L;
-        try {
-            JSONObject hist = Prefs.history(ctx);
-            JSONObject o = hist.optJSONObject(day);
-            if (o == null) o = new JSONObject();
-            JSONArray arr = o.optJSONArray("exp");
-            if (arr == null) arr = new JSONArray();
-            JSONObject ev = new JSONObject();
-            ev.put("at", System.currentTimeMillis());
-            ev.put("db", db);
-            ev.put("min", minutes);
-            ev.put("src", src);
-            arr.put(ev);
-            o.put("exp", arr);
-            hist.put(day, o);
-            Prefs.saveHistory(ctx, hist);
-        } catch (Throwable t) {
-            Diagnostics.add("写入暴露明细失败：" + t);
-        }
+        final long at = System.currentTimeMillis();
+        boolean ok = Prefs.updateHistory(ctx, new Prefs.HistoryEdit() {
+            @Override
+            public void apply(JSONObject hist) throws Exception {
+                JSONObject o = hist.optJSONObject(day);
+                if (o == null) o = new JSONObject();
+                JSONArray arr = o.optJSONArray("exp");
+                if (arr == null) arr = new JSONArray();
+                JSONObject ev = new JSONObject();
+                ev.put("at", at);
+                ev.put("db", db);
+                ev.put("min", minutes);
+                ev.put("src", src);
+                arr.put(ev);
+                o.put("exp", arr);
+                hist.put(day, o);
+            }
+        });
+        if (!ok) Diagnostics.add("写入暴露明细失败");
+        dayDirty = true;
         flushNow();
         Diagnostics.add("手动暴露：" + src + " " + db + "dB " + minutes + "min");
     }

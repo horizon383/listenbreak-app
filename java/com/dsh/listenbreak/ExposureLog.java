@@ -40,24 +40,28 @@ public final class ExposureLog {
                 e.addManualExposure(scene.db, minutes, scene.name);
                 return;
             }
-            String day = Prefs.todayKey();
-            JSONObject hist = Prefs.history(c);
-            JSONObject o = hist.optJSONObject(day);
-            if (o == null) o = new JSONObject();
-            double dose = o.optDouble("dose", 0.0)
-                    + DoseModel.dosePa2h(scene.db, minutes * 60000L);
-            o.put("dose", dose);
-            JSONArray arr = o.optJSONArray("exp");
-            if (arr == null) arr = new JSONArray();
-            JSONObject ev = new JSONObject();
-            ev.put("at", System.currentTimeMillis());
-            ev.put("db", scene.db);
-            ev.put("min", minutes);
-            ev.put("src", scene.name);
-            arr.put(ev);
-            o.put("exp", arr);
-            hist.put(day, o);
-            Prefs.saveHistory(c, hist);
+            final String day = Prefs.todayKey();
+            final long at = System.currentTimeMillis();
+            Prefs.updateHistory(c, new Prefs.HistoryEdit() {
+                @Override
+                public void apply(JSONObject hist) throws Exception {
+                    JSONObject o = hist.optJSONObject(day);
+                    if (o == null) o = new JSONObject();
+                    double dose = o.optDouble("dose", 0.0)
+                            + DoseModel.dosePa2h(scene.db, minutes * 60000L);
+                    o.put("dose", Math.round(dose * 1e9) / 1e9);
+                    JSONArray arr = o.optJSONArray("exp");
+                    if (arr == null) arr = new JSONArray();
+                    JSONObject ev = new JSONObject();
+                    ev.put("at", at);
+                    ev.put("db", scene.db);
+                    ev.put("min", minutes);
+                    ev.put("src", scene.name);
+                    arr.put(ev);
+                    o.put("exp", arr);
+                    hist.put(day, o);
+                }
+            });
             Diagnostics.add("手动暴露：" + scene.name + " " + minutes + " 分钟");
         } catch (Throwable t) {
             Diagnostics.add("手动暴露写入失败：" + t);

@@ -9,7 +9,16 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 
-/** 设置项、每日历史、会话状态。全部本机 SharedPreferences。 */
+/**
+ * 设置项、每日历史、会话状态。全部本机 SharedPreferences。
+ *
+ * 性能要点：
+ *  - SharedPreferences 实例只取一次并缓存；
+ *  - 每日历史 JSON 常驻内存，只在真正变化时序列化写回，避免每次刷新/落盘都重新解析；
+ *  - 历史对象的修改统一走 {@link #updateHistory}，读取用同步的 {@link #dayStats}/{@link #dayDose}，
+ *    保证计时线程与界面线程并发访问时不会读到半截数据；
+ *  - 日期格式化用 ThreadLocal 复用，避免每秒/每次刷新都新建 SimpleDateFormat。
+ */
 public final class Prefs {
     private static final String FILE = "listenbreak";
 
@@ -79,10 +88,37 @@ public final class Prefs {
     public static final int DEF_VOL_NAG_PCT = 85;
     public static final int DEF_VOL_NAG_MIN = 5;
 
+    /** 历史 JSON 的就地修改回调，只在 {@link #updateHistory} 的锁内执行。 */
+    public interface HistoryEdit {
+        void apply(JSONObject hist) throws Exception;
+    }
+
+    private static volatile SharedPreferences sSp;
+    private static JSONObject sHist;
+    private static boolean sHistLoaded;
+
+    private static final ThreadLocal<SimpleDateFormat> DAY_FMT =
+            new ThreadLocal<SimpleDateFormat>() {
+                @Override
+                protected SimpleDateFormat initialValue() {
+                    return new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                }
+            };
+
     private Prefs() {}
 
     public static SharedPreferences sp(Context c) {
-        return c.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        SharedPreferences p = sSp;
+        if (p == null) {
+            synchronized (Prefs.class) {
+                p = sSp;
+                if (p == null) {
+                    p = c.getApplicationContext().getSharedPreferences(FILE, Context.MODE_PRIVATE);
+                    sSp = p;
+                }
+            }
+        }
+        return p;
     }
 
     public static int getInt(Context c, String k, int def) {
@@ -122,29 +158,52 @@ public final class Prefs {
     }
 
     public static String dayKey(long t) {
-        return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(t));
+        return DAY_FMT.get().format(new Date(t));
     }
 
     public static String todayKey() {
         return dayKey(System.currentTimeMillis());
     }
 
-    public static JSONObject history(Context c) {
+    /**
+     * 取每日历史的内存缓存。不要直接修改返回对象；改历史请用 {@link #updateHistory}。
+     * 需要遍历所有日期时请先 synchronized (Prefs.class)，避免与计时线程写入并发。
+     */
+    public static synchronized JSONObject history(Context c) {
+        if (!sHistLoaded) {
+            sHistLoaded = true;
+            try {
+                String s = sp(c).getString(K_HIST, "");
+                sHist = (s == null || s.length() == 0) ? new JSONObject() : new JSONObject(s);
+            } catch (Throwable t) {
+                sHist = new JSONObject();
+            }
+        }
+        return sHist;
+    }
+
+    /** 原子地读-改-写每日历史，只序列化一次。返回是否成功。 */
+    public static synchronized boolean updateHistory(Context c, HistoryEdit edit) {
         try {
-            String s = sp(c).getString(K_HIST, "");
-            if (s == null || s.length() == 0) return new JSONObject();
-            return new JSONObject(s);
+            JSONObject h = history(c);
+            if (edit != null) edit.apply(h);
+            saveHistory(c, h);
+            return true;
         } catch (Throwable t) {
-            return new JSONObject();
+            return false;
         }
     }
 
-    public static void saveHistory(Context c, JSONObject h) {
-        sp(c).edit().putString(K_HIST, h.toString()).apply();
+    public static synchronized void saveHistory(Context c, JSONObject h) {
+        if (h != null) {
+            sHist = h;
+            sHistLoaded = true;
+        }
+        sp(c).edit().putString(K_HIST, h == null ? "" : h.toString()).apply();
     }
 
     /** {耳机ms, 外放ms, 提醒次数} */
-    public static long[] dayStats(JSONObject h, String key) {
+    public static synchronized long[] dayStats(JSONObject h, String key) {
         long[] r = new long[]{0L, 0L, 0L};
         try {
             JSONObject o = h == null ? null : h.optJSONObject(key);
@@ -158,7 +217,7 @@ public final class Prefs {
         return r;
     }
 
-    public static double dayDose(JSONObject h, String key) {
+    public static synchronized double dayDose(JSONObject h, String key) {
         try {
             JSONObject o = h == null ? null : h.optJSONObject(key);
             return o == null ? 0.0 : o.optDouble("dose", 0.0);

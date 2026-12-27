@@ -1,0 +1,7 @@
+# 听歇桌面端：核心逻辑与界面只用 Python 标准库（含 tkinter，python.org 官方安装包自带）。
+# 下面三个包只在 Windows 上用于读取系统媒体会话（SMTC，显示播放器与曲目名）：
+#   pip install -r requirements.txt
+# 不安装也能运行：会降级为按输出峰值判断是否在出声，只是看不到曲目名。
+winrt-Windows.Media.Control; sys_platform == "win32"
+winrt-Windows.Foundation; sys_platform == "win32"
+winrt-Windows.Foundation.Collections; sys_platform == "win32"

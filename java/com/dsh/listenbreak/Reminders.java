@@ -130,8 +130,31 @@ public final class Reminders {
     }
 
     // ------------------------------------------------------------ 弱提醒
+    // 这些入口可能从计时线程调用；统一转到主线程，再操作通知 / 悬浮窗 / 视图。
 
-    static void weakTrack(Context c, Engine e) {
+    private static void postUi(final Runnable r) {
+        H.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    r.run();
+                } catch (Throwable t) {
+                    Diagnostics.add("提醒失败：" + t);
+                }
+            }
+        });
+    }
+
+    static void weakTrack(final Context c, final Engine e) {
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                weakTrackNow(c.getApplicationContext(), e);
+            }
+        });
+    }
+
+    private static void weakTrackNow(Context c, Engine e) {
         String who = appName(e.curPkg);
         String title = "这首歌挺长的" + (who.length() > 0 ? "（" + who + "）" : "");
         int lng = Prefs.getInt(c, Prefs.K_LONG, Prefs.DEF_LONG);
@@ -142,7 +165,16 @@ public final class Reminders {
         post(c, CH_WEAK, ID_WEAK, title, body, Notification.PRIORITY_DEFAULT, openApp(c), true);
     }
 
-    static void volumeNag(Context c, int pct) {
+    static void volumeNag(final Context c, final int pct) {
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                volumeNagNow(c.getApplicationContext(), pct);
+            }
+        });
+    }
+
+    private static void volumeNagNow(Context c, int pct) {
         int hold = Prefs.getInt(c, Prefs.K_VOL_NAG_MIN, Prefs.DEF_VOL_NAG_MIN);
         String holdText = Prefs.getBool(c, Prefs.K_DEBUG, false)
                 ? hold + " 秒" : hold + " 分钟";
@@ -151,56 +183,104 @@ public final class Reminders {
         post(c, CH_WEAK, ID_VOL, "音量有点高", body, Notification.PRIORITY_DEFAULT, openApp(c), true);
     }
 
-    static void dailyBudget(Context c, Engine e) {
+    static void dailyBudget(final Context c, final Engine e) {
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                dailyBudgetNow(c.getApplicationContext(), e);
+            }
+        });
+    }
+
+    private static void dailyBudgetNow(Context c, Engine e) {
         int limit = Prefs.getInt(c, Prefs.K_HP_DAILY, Prefs.DEF_HP_DAILY);
-        int used = (int) Math.round(e.dayHp / 60000.0);
+        long[] s = e == null ? null : e.snapshot();
+        int used = s == null ? 0 : (int) Math.round(s[0] / 60000.0);
         String body = "今天戴耳机已经 " + used + " 分钟，超过你设的参考上限 " + limit + " 分钟。"
                 + "接下来可以换外放，或者让耳朵安静一会儿。";
         post(c, CH_WEAK, ID_BUDGET, "今天的耳机时间到参考上限了", body,
                 Notification.PRIORITY_DEFAULT, openApp(c), true);
     }
 
-    static void speakerBudget(Context c, Engine e) {
+    static void speakerBudget(final Context c, final Engine e) {
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                speakerBudgetNow(c.getApplicationContext(), e);
+            }
+        });
+    }
+
+    private static void speakerBudgetNow(Context c, Engine e) {
         int limit = Prefs.getInt(c, Prefs.K_SP_DAILY, Prefs.DEF_SP_DAILY);
-        int used = (int) Math.round(e.daySp / 60000.0);
+        long[] s = e == null ? null : e.snapshot();
+        int used = s == null ? 0 : (int) Math.round(s[1] / 60000.0);
         String body = "今天外放已经 " + used + " 分钟，超过你设的参考上限 " + limit + " 分钟。"
                 + "外放也会让耳朵一直暴露在声音里，可以顺手把音量降一档。";
         post(c, CH_WEAK, ID_SPBUDGET, "今天的外放时间到参考上限了", body,
                 Notification.PRIORITY_DEFAULT, openApp(c), true);
     }
 
-    static void digest(Context c, String title, String text) {
-        post(c, CH_DIGEST, ID_DIGEST, title, text, Notification.PRIORITY_DEFAULT, openApp(c), true);
+    static void digest(final Context c, final String title, final String text) {
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                post(c.getApplicationContext(), CH_DIGEST, ID_DIGEST, title, text,
+                        Notification.PRIORITY_DEFAULT, openApp(c.getApplicationContext()), true);
+            }
+        });
     }
 
-    static void permLost(Context c) {
-        Intent i = new Intent(c, OnboardingActivity.class);
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        PendingIntent pi = PendingIntent.getActivity(c, 42, i,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        post(c, CH_PERM, ID_PERM, "听歇失去通知使用权",
-                "没有它就读不到播放状态，所有提醒都会失效。点这里重新开启。",
-                Notification.PRIORITY_DEFAULT, pi, true);
+    static void permLost(final Context c) {
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                Context app = c.getApplicationContext();
+                Intent i = new Intent(app, OnboardingActivity.class);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                PendingIntent pi = PendingIntent.getActivity(app, 42, i,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                post(app, CH_PERM, ID_PERM, "听歇失去通知使用权",
+                        "没有它就读不到播放状态，所有提醒都会失效。点这里重新开启。",
+                        Notification.PRIORITY_DEFAULT, pi, true);
+            }
+        });
     }
 
     // ------------------------------------------------------------ 强提醒
 
-    static void strong(Context c, Engine e) {
-        showStrong(c, e, "该让耳朵歇歇了", lead(e), body(e));
+    static void strong(final Context c, final Engine e) {
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                showStrong(c.getApplicationContext(), e, "该让耳朵歇歇了", lead(e), body(e));
+            }
+        });
     }
 
-    static void strongCustom(Context c, Engine e, String title, String lead, String body) {
-        showStrong(c, e, title, lead, body);
+    static void strongCustom(final Context c, final Engine e, final String title,
+                             final String lead, final String body) {
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                showStrong(c.getApplicationContext(), e, title, lead, body);
+            }
+        });
     }
 
-    static void weekLimit(Context c, Engine e) {
-        int pct = (int) Math.round(e.weekDosePct());
-        showStrong(c, e, "本周额度用完了",
-                "本周声剂量已经到 " + pct + "%，按 WHO-ITU H.870 的参考额度算是用满了。",
-                "额度不是硬性红线，但再听就是超额暴露。\n\n"
-                        + "接下来这周：能外放就外放；必须戴耳机时把音量降一档；"
-                        + "每次听 40 分钟左右主动歇 5–10 分钟。\n\n"
-                        + "顺带一提：耳鸣、耳闷、听不清高频，是比额度更该当回事的信号，别硬撑。");
+    static void weekLimit(final Context c, final Engine e) {
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                int pct = (int) Math.round(e == null ? 0 : e.weekDosePct());
+                showStrong(c.getApplicationContext(), e, "本周额度用完了",
+                        "本周声剂量已经到 " + pct + "%，按 WHO-ITU H.870 的参考额度算是用满了。",
+                        "额度不是硬性红线，但再听就是超额暴露。\n\n"
+                                + "接下来这周：能外放就外放；必须戴耳机时把音量降一档；"
+                                + "每次听 40 分钟左右主动歇 5–10 分钟。\n\n"
+                                + "顺带一提：耳鸣、耳闷、听不清高频，是比额度更该当回事的信号，别硬撑。");
+            }
+        });
     }
 
     private static void showStrong(Context c, Engine e, String title, String lead, String body) {
@@ -399,7 +479,8 @@ public final class Reminders {
 
     private static String lead(Engine e) {
         if (e == null) return "到休息的时间了。";
-        long min = Math.max(1L, e.sessionMs / 60000L);
+        long[] s = e.snapshot();
+        long min = Math.max(1L, s[3] / 60000L);
         return "这一轮已经听了 " + min + " 分钟。这首歌刚好唱完，现在放下耳机最省事。";
     }
 
@@ -413,11 +494,13 @@ public final class Reminders {
             sb.append("\n\n本周已用额度约 ").append(pct).append("%");
             if (pct >= 100) sb.append("（已超额）");
             sb.append("。");
-            long today = (long) Math.round((e.dayHp + e.daySp) / 60000.0);
+            long[] s = e.snapshot();
+            long hp = s[0], sp = s[1];
+            long today = (long) Math.round((hp + sp) / 60000.0);
             if (today > 0) {
                 sb.append("今天已听 ").append(today).append(" 分钟");
-                if (e.dayHp > 0) {
-                    sb.append("，其中耳机约 ").append(Math.round(e.dayHp / 60000.0)).append(" 分钟");
+                if (hp > 0) {
+                    sb.append("，其中耳机约 ").append(Math.round(hp / 60000.0)).append(" 分钟");
                 }
                 sb.append("。");
             }
@@ -427,7 +510,16 @@ public final class Reminders {
 
     // ------------------------------------------------------------ 休息倒计时
 
-    static void startRest(Context c, long durationMs) {
+    static void startRest(final Context c, final long durationMs) {
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                startRestNow(c.getApplicationContext(), durationMs);
+            }
+        });
+    }
+
+    private static void startRestNow(Context c, long durationMs) {
         ensureChannels(c);
         Notification.Builder b = new Notification.Builder(c, CH_REST)
                 .setSmallIcon(R.drawable.ic_stat)
@@ -445,7 +537,16 @@ public final class Reminders {
         }
     }
 
-    static void updateRest(Context c, long remainMs) {
+    static void updateRest(final Context c, final long remainMs) {
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                updateRestNow(c.getApplicationContext(), remainMs);
+            }
+        });
+    }
+
+    private static void updateRestNow(Context c, long remainMs) {
         try {
             Notification.Builder b = new Notification.Builder(c, CH_REST)
                     .setSmallIcon(R.drawable.ic_stat)
@@ -461,12 +562,17 @@ public final class Reminders {
         }
     }
 
-    static void cancelRest(Context c) {
-        try {
-            NotificationManager m = nm(c);
-            if (m != null) m.cancel(ID_REST);
-        } catch (Throwable ignored) {
-        }
+    static void cancelRest(final Context c) {
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    NotificationManager m = nm(c.getApplicationContext());
+                    if (m != null) m.cancel(ID_REST);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
     }
 
     private static String fmt(long ms) {

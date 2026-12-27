@@ -48,7 +48,11 @@ public class MainActivity extends Activity {
     private int titleTaps;
     private int shownPct = -1;
     private boolean entranceShown;
+    private boolean pauseShown;
     private FrameLayout mount;
+    private FrameLayout content;
+    /** 记录页最近 7 天列表的数据签名：只有显示内容变了才重建行视图。 */
+    private String historySig = "";
 
     private String[] tabTitles = {"概览", "记录", "设置"};
     private String[] tabSubs = {"听到哪了，离休息还有多远", "这一周听得多不多", "规则、权限与排查"};
@@ -99,7 +103,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         ui = Ui.of(this);
         Ui.applyWindow(this, ui.dark, ui.bg);
-        Prefs.putInt(this, Prefs.K_SCHEMA, 2);
+        if (Prefs.getInt(this, Prefs.K_SCHEMA, 0) != 2) Prefs.putInt(this, Prefs.K_SCHEMA, 2);
         if (savedInstanceState != null) tab = savedInstanceState.getInt("tab", 0);
         mount = new FrameLayout(this);
         mount.setBackground(ui.background());
@@ -190,7 +194,7 @@ public class MainActivity extends Activity {
     private void boot() {
         try {
             if (Perms.allRequiredOn(this)) {
-                WatchService.start(this);
+                if (!WatchService.isRunning()) WatchService.start(this);
                 Engine.get(this).start();
                 WeeklyDigest.schedule(this);
                 WeeklyDigest.maybeRun(this);
@@ -222,16 +226,10 @@ public class MainActivity extends Activity {
         LinearLayout root = ui.column();
         root.setBackground(ui.background());
 
-        FrameLayout content = new FrameLayout(this);
-        pages[0] = pageShell(buildOverview(), tabTitles[0], tabSubs[0]);
-        pages[1] = pageShell(buildHistory(), tabTitles[1], tabSubs[1]);
-        pages[2] = pageShell(buildSettings(), tabTitles[2], tabSubs[2]);
-        for (int i = 0; i < pages.length; i++) {
-            FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-            pages[i].setVisibility(i == tab ? View.VISIBLE : View.GONE);
-            content.addView(pages[i], p);
-        }
+        content = new FrameLayout(this);
+        pages = new View[3];
+        // 首屏只构建当前页签；记录页 / 设置页第一次切到时再建，降低冷启动和换主题的开销。
+        ensurePage(tab);
         root.addView(content, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -268,12 +266,30 @@ public class MainActivity extends Activity {
         return root;
     }
 
+    /** 按需构建某一页签的视图；已构建过则直接返回。 */
+    private void ensurePage(int i) {
+        if (pages[i] != null) return;
+        View page;
+        if (i == 0) {
+            page = pageShell(buildOverview(), tabTitles[0], tabSubs[0]);
+        } else if (i == 1) {
+            page = pageShell(buildHistory(), tabTitles[1], tabSubs[1]);
+        } else {
+            page = pageShell(buildSettings(), tabTitles[2], tabSubs[2]);
+        }
+        pages[i] = page;
+        page.setVisibility(i == tab ? View.VISIBLE : View.GONE);
+        content.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
     private void switchTab(int i) {
         if (i == tab) {
             updateNav();
             return;
         }
         final int oldIdx = tab;
+        ensurePage(i);
         tab = i;
         final View next = pages[i];
         final View prev = pages[oldIdx];
@@ -496,12 +512,14 @@ public class MainActivity extends Activity {
 
     private boolean hasAnyUsage() {
         try {
-            org.json.JSONObject hist = Prefs.history(this);
-            java.util.Iterator<String> it = hist.keys();
-            while (it.hasNext()) {
-                String k = it.next();
-                long[] d = Prefs.dayStats(hist, k);
-                if (d[0] > 0 || d[1] > 0 || d[2] > 0 || Prefs.dayDose(hist, k) > 0) return true;
+            synchronized (Prefs.class) {
+                org.json.JSONObject hist = Prefs.history(this);
+                java.util.Iterator<String> it = hist.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    long[] d = Prefs.dayStats(hist, k);
+                    if (d[0] > 0 || d[1] > 0 || d[2] > 0 || Prefs.dayDose(hist, k) > 0) return true;
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -605,6 +623,7 @@ public class MainActivity extends Activity {
 
     private LinearLayout buildHistory() {
         LinearLayout p = pageColumn();
+        historySig = "";
 
         LinearLayout recap = ui.card();
         LinearLayout recapHead = ui.row();
@@ -898,18 +917,32 @@ public class MainActivity extends Activity {
 
     // ================================================================ 刷新
 
+    /** 只刷新当前可见页签；隐藏页不白算、不重建视图，切页时再刷新。 */
     private void refresh() {
-        // 权限横幅与状态
+        if (tab == 0 && pages[0] != null) {
+            refreshOverview();
+        } else if (tab == 1 && pages[1] != null) {
+            refreshHistoryPage();
+        } else if (tab == 2 && pages[2] != null) {
+            refreshSettingsPage();
+        }
+    }
+
+    /** 文本没变就不调用 setText，省掉重复的 measure/layout/draw。 */
+    private static void setText(TextView tv, CharSequence s) {
+        if (tv == null) return;
+        CharSequence cur = tv.getText();
+        if (cur != null && cur.length() == s.length() && cur.toString().equals(s.toString())) return;
+        tv.setText(s);
+    }
+
+    private void refreshSettingsPage() {
         int missing = Perms.missingRequired(this);
         if (missing == 0) {
-            bannerRow.setVisibility(View.GONE);
-            tvPermStatus.setText("全部就绪");
+            setText(tvPermStatus, "全部就绪");
             tvPermStatus.setTextColor(ui.sub);
         } else {
-            bannerRow.setVisibility(View.VISIBLE);
-            tvBannerText.setText("还有 " + missing + " 项必需权限没开（"
-                    + Perms.firstMissingTitle(this) + " 等），点这里去开。没开的话提醒会失效。");
-            tvPermStatus.setText("缺 " + missing + " 项必需权限");
+            setText(tvPermStatus, "缺 " + missing + " 项必需权限");
             tvPermStatus.setTextColor(ui.warn);
         }
         if (tvDebugHint != null) {
@@ -917,6 +950,18 @@ public class MainActivity extends Activity {
                     ? View.VISIBLE : View.GONE);
         }
         refreshRuleSummaries();
+    }
+
+    private void refreshOverview() {
+        // 权限横幅
+        int missing = Perms.missingRequired(this);
+        if (missing == 0) {
+            if (bannerRow.getVisibility() != View.GONE) bannerRow.setVisibility(View.GONE);
+        } else {
+            if (bannerRow.getVisibility() != View.VISIBLE) bannerRow.setVisibility(View.VISIBLE);
+            setText(tvBannerText, "还有 " + missing + " 项必需权限没开（"
+                    + Perms.firstMissingTitle(this) + " 等），点这里去开。没开的话提醒会失效。");
+        }
 
         Engine e = Engine.peek();
         boolean started = e != null && e.isStarted();
@@ -925,42 +970,45 @@ public class MainActivity extends Activity {
         // 现在
         boolean live = MusicListenerService.isLive();
         boolean ok = started && live;
-        tvNowChip.setText(ok ? "监听中" : "未连接");
+        setText(tvNowChip, ok ? "监听中" : "未连接");
         tvNowChip.setTextColor(ok ? ui.accent : ui.warn);
         tvNowChip.setBackground(ui.round(ok ? ui.accentSoft : ui.surface2, 99));
 
         boolean playing = started && e.isPlayingNow() && e.currentTrack().length() > 0;
         if (wave != null) wave.setActive(playing);
         if (playing) {
-            tvTrack.setText(e.currentTrack());
+            setText(tvTrack, e.currentTrack());
             tvTrack.setTextColor(ui.text);
         } else if (started) {
-            tvTrack.setText("没有在放音乐");
+            setText(tvTrack, "没有在放音乐");
             tvTrack.setTextColor(ui.sub);
         } else {
-            tvTrack.setText("监听未连接");
+            setText(tvTrack, "监听未连接");
             tvTrack.setTextColor(ui.sub);
         }
 
         if (started) {
-            tvRound.setText("本轮已听 " + Util.fmtShort(s[3])
+            setText(tvRound, "本轮已听 " + Util.fmtShort(s[3])
                     + (e.isArmedNow() ? " · 已到待提醒，等这首结束" : " · 未到提醒点"));
-            tvVol.setText("音量 " + e.volumePct() + "% · 估计 " + e.currentDb() + " dB · "
+            setText(tvVol, "音量 " + e.volumePct() + "% · 估计 " + e.currentDb() + " dB · "
                     + (Prefs.isChild(this) ? "儿童" : "成人") + "参照");
         } else {
-            tvRound.setText("打开「权限引导」把必需项开齐");
-            tvVol.setText("音量 —");
+            setText(tvRound, "打开「权限引导」把必需项开齐");
+            setText(tvVol, "音量 —");
         }
 
         long pauseUntil = Prefs.getLong(this, Prefs.K_PAUSE_UNTIL, 0L);
         boolean paused = pauseUntil > System.currentTimeMillis();
-        btnPause.setText(paused ? "已暂停提醒 · 点此恢复" : "暂停提醒 1 小时");
-        btnPause.setBackground(paused ? ui.ghostBg() : ui.primaryBg());
-        btnPause.setTextColor(paused ? ui.text : ui.accentInk);
+        if (paused != pauseShown) {
+            pauseShown = paused;
+            btnPause.setText(paused ? "已暂停提醒 · 点此恢复" : "暂停提醒 1 小时");
+            btnPause.setBackground(paused ? ui.ghostBg() : ui.primaryBg());
+            btnPause.setTextColor(paused ? ui.text : ui.accentInk);
+        }
 
         // 剂量：主显示是「今天的额度」，周总额度收在卡片内
         boolean child = Prefs.isChild(this);
-        tvDoseRef.setText((child ? "儿童" : "成人") + " · " + (child ? "75" : "80") + " dB 参照");
+        setText(tvDoseRef, (child ? "儿童" : "成人") + " · " + (child ? "75" : "80") + " dB 参照");
         double weekDose = started ? e.weekDose() : weekDoseFromPrefs();
         double todayDose = started ? e.todayDose() : todayDoseFromPrefs();
         double allowance = DoseModel.allowancePa2h(child);
@@ -991,9 +1039,9 @@ public class MainActivity extends Activity {
         tvLeft.setTextColor(over ? ui.danger : ui.text);
         ringDose.setColor(over ? ui.danger : ui.warn);
         ringDose.setRatio(1f - remainPct / 100f);
-        tvLegendUsed.setText("今日已用 " + todayUsedPct + "%");
+        setText(tvLegendUsed, "今日已用 " + todayUsedPct + "%");
         tvLegendUsed.setTextColor(todayUsedPct >= 100 ? ui.danger : ui.warn);
-        tvLegendRemain.setText("本周剩 " + weekRemainPct + "%");
+        setText(tvLegendRemain, "本周剩 " + weekRemainPct + "%");
         tvLegendRemain.setTextColor(weekOver ? ui.danger : ui.accent);
         if (tvWeekTitle != null) tvWeekTitle.setTextColor(weekOver ? ui.danger : ui.sub);
         if (weekBar != null) {
@@ -1002,40 +1050,38 @@ public class MainActivity extends Activity {
         }
         if (started) {
             if (weekRemainDose <= 0.0) {
-                tvLeftCap.setText("本周总额度已用完");
-                tvLeft.setText("已用完");
+                setText(tvLeftCap, "本周总额度已用完");
+                setText(tvLeft, "已用完");
             } else if (dayRemain <= 0.0) {
-                tvLeftCap.setText("今天的额度已用完");
-                tvLeft.setText("本周还剩 " + weekRemainPct + "%");
+                setText(tvLeftCap, "今天的额度已用完");
+                setText(tvLeft, "本周还剩 " + weekRemainPct + "%");
             } else if (e.currentDb() <= 0 || e.volumePct() <= 0) {
-                tvLeftCap.setText("按当前音量还能听");
-                tvLeft.setText("播放后估算");
+                setText(tvLeftCap, "按当前音量还能听");
+                setText(tvLeft, "播放后估算");
             } else {
                 boolean weekBinds = weekRemainDose < dayRemain;
-                tvLeftCap.setText(weekBinds ? "本周额度先到 · 还能听" : "按当前音量还能听");
+                setText(tvLeftCap, weekBinds ? "本周额度先到 · 还能听" : "按当前音量还能听");
                 long left = e.minutesLeftTodayAtCurrentVolume();
                 String text;
                 if (left <= 0L) text = "不足 1 分钟";
                 else if (left >= 24L * 60L) text = "今天够听";
                 else text = Util.fmtShort(left * 60000L);
-                tvLeft.setText(text);
+                setText(tvLeft, text);
             }
         } else {
-            tvLeftCap.setText("开始监听后显示");
-            tvLeft.setText("—");
+            setText(tvLeftCap, "开始监听后显示");
+            setText(tvLeft, "—");
         }
 
         // 今日小方块
-        tvTileHp.setText(Util.fmtShort(s[0]));
-        tvTileSp.setText(Util.fmtShort(s[1]));
-        tvTileRem.setText(s[2] + " 次");
+        setText(tvTileHp, Util.fmtShort(s[0]));
+        setText(tvTileSp, Util.fmtShort(s[1]));
+        setText(tvTileRem, s[2] + " 次");
 
         if (welcomeCard != null && welcomeAutoHide
                 && (s[0] > 0 || s[1] > 0 || s[2] > 0 || s[3] > 0)) {
             hideWelcome();
         }
-
-        refreshHistory();
     }
 
     /** 设置页三条摘要：所有细项都在弹层里改，这里只报当前值。 */
@@ -1060,13 +1106,15 @@ public class MainActivity extends Activity {
                 + " · 音量 " + Prefs.getInt(this, Prefs.K_VOL_NAG_PCT, Prefs.DEF_VOL_NAG_PCT) + "% 提醒");
     }
 
-    private void refreshHistory() {
+    private void refreshHistoryPage() {
+        if (bars == null) return;
         org.json.JSONObject hist = Prefs.history(this);
         Engine e = Engine.peek();
         boolean live = e != null && e.isStarted();
         long[] todayStats = live ? e.snapshot() : null;
         double todayDose = live ? e.todayDose() : 0.0;
-        String todayKey = Prefs.todayKey();
+        java.time.LocalDate todayDate = java.time.LocalDate.now();
+        String todayKey = todayDate.toString();
         boolean child = Prefs.isChild(this);
 
         // 本周复盘：周一到今天（和本周剂量同一口径）
@@ -1080,28 +1128,34 @@ public class MainActivity extends Activity {
             wSp += d[1];
             wRem += d[2];
         }
-        tvWeek.setText(Util.fmtShort(wHp));
-        tvWeekSp.setText(Util.fmtShort(wSp));
-        tvWeekRem.setText(wRem + " 次");
+        setText(tvWeek, Util.fmtShort(wHp));
+        setText(tvWeekSp, Util.fmtShort(wSp));
+        setText(tvWeekRem, wRem + " 次");
 
-        // 最近 7 天：空状态和每一行都用同口径，今天优先用引擎实时值
-        List<String> days = lastDays(7);
+        // 最近 7 天：一次算好日期键；只有显示出来的数字变了才重建列表
+        String[] week7 = new String[7];
+        for (int i = 0; i < 7; i++) week7[i] = todayDate.minusDays(6 - i).toString();
         boolean recentAny = false;
-        for (int i = 0; i < days.size(); i++) {
-            String k = days.get(i);
+        StringBuilder sig = new StringBuilder(96);
+        for (int i = 0; i < 7; i++) {
+            String k = week7[i];
             boolean today = k.equals(todayKey) && todayStats != null;
             long[] d = today ? todayStats : Prefs.dayStats(hist, k);
             double dd = today ? todayDose : Prefs.dayDose(hist, k);
             if (d[0] > 0 || d[1] > 0 || d[2] > 0 || dd > 0) recentAny = true;
+            sig.append(Util.fmtShort(d[0])).append('|')
+                    .append(Util.fmtShort(d[1])).append('|')
+                    .append(d[2]).append('|')
+                    .append(fmtPct(DoseModel.dosePct(dd, child))).append(';');
         }
+        sig.append(recentAny ? '1' : '0');
 
+        // 近 30 天柱状图
         double peak = 0;
         boolean anyDose = false;
         double[] all = new double[30];
         for (int i = 0; i < all.length; i++) {
-            Calendar cal = Calendar.getInstance();
-            cal.add(Calendar.DAY_OF_YEAR, -(all.length - 1 - i));
-            String k = Prefs.dayKey(cal.getTimeInMillis());
+            String k = todayDate.minusDays(all.length - 1 - i).toString();
             boolean today = k.equals(todayKey) && todayStats != null;
             double d = today ? todayDose : Prefs.dayDose(hist, k);
             double pct = DoseModel.dosePct(d, child);
@@ -1110,27 +1164,30 @@ public class MainActivity extends Activity {
             if (pct > peak) peak = pct;
         }
         bars.setData(all);
-        tvChartPeak.setText(anyDose ? "最高 " + fmtPct(peak) : "还没有记录");
+        setText(tvChartPeak, anyDose ? "最高 " + fmtPct(peak) : "还没有记录");
         tvChartPeak.setTextColor(anyDose ? ui.accent : ui.faint);
-        bars.setVisibility(anyDose ? View.VISIBLE : View.GONE);
-        chartEmptyView.setVisibility(anyDose ? View.GONE : View.VISIBLE);
+        int barVis = anyDose ? View.VISIBLE : View.GONE;
+        if (bars.getVisibility() != barVis) bars.setVisibility(barVis);
+        int emptyVis = anyDose ? View.GONE : View.VISIBLE;
+        if (chartEmptyView.getVisibility() != emptyVis) chartEmptyView.setVisibility(emptyVis);
+
+        if (sig.toString().equals(historySig)) return;
+        historySig = sig.toString();
 
         histBox.removeAllViews();
         if (!recentAny) {
             histBox.addView(emptyHint(R.drawable.ic_headset, "最近 7 天还没有记录",
                     "戴上耳机听一首歌，这里就会出现每天的时长和剂量。"), m(0, 4, 0, 4));
-        } else for (int i = days.size() - 1; i >= 0; i--) {
-            String key = days.get(i);
+        } else for (int i = 6; i >= 0; i--) {
+            String key = week7[i];
             boolean today = key.equals(todayKey) && todayStats != null;
             long[] d = today ? todayStats : Prefs.dayStats(hist, key);
             double dd = today ? todayDose : Prefs.dayDose(hist, key);
             double rawPct = DoseModel.dosePct(dd, child);
             int pct = (int) Math.round(rawPct);
-            Calendar cal = Calendar.getInstance();
-            cal.add(Calendar.DAY_OF_YEAR, -(days.size() - 1 - i));
-            String wd = "周" + "日一二三四五六".charAt(cal.get(Calendar.DAY_OF_WEEK) - 1);
-            String dayLabel = i == days.size() - 1 ? "今天"
-                    : (i == days.size() - 2 ? "昨天" : wd);
+            java.time.LocalDate date = todayDate.minusDays(6 - i);
+            String wd = "周" + "一二三四五六日".charAt(date.getDayOfWeek().getValue() - 1);
+            String dayLabel = i == 6 ? "今天" : (i == 5 ? "昨天" : wd);
             int pillFg = pct >= 100 ? ui.danger : (pct >= 60 ? ui.warn : ui.accent);
             int pillBg = pct >= 100 ? ui.dangerSoft : (pct >= 60 ? ui.warnSoft : ui.accentSoft);
 
@@ -1340,15 +1397,19 @@ public class MainActivity extends Activity {
 
     private void resetTodayPrefs() {
         try {
-            org.json.JSONObject h = Prefs.history(this);
-            org.json.JSONObject o = h.optJSONObject(Prefs.todayKey());
-            if (o == null) o = new org.json.JSONObject();
-            o.put("hp", 0);
-            o.put("sp", 0);
-            o.put("rem", 0);
-            o.put("dose", 0);
-            h.put(Prefs.todayKey(), o);
-            Prefs.saveHistory(this, h);
+            final String day = Prefs.todayKey();
+            Prefs.updateHistory(this, new Prefs.HistoryEdit() {
+                @Override
+                public void apply(org.json.JSONObject h) throws Exception {
+                    org.json.JSONObject o = h.optJSONObject(day);
+                    if (o == null) o = new org.json.JSONObject();
+                    o.put("hp", 0);
+                    o.put("sp", 0);
+                    o.put("rem", 0);
+                    o.put("dose", 0);
+                    h.put(day, o);
+                }
+            });
             Prefs.sp(this).edit()
                     .remove(Prefs.K_HP_WARN)
                     .remove(Prefs.K_SP_WARN_DAY)
@@ -1576,9 +1637,11 @@ public class MainActivity extends Activity {
             if (en != null && en.isStarted()) en.flushNow();
             org.json.JSONObject hist = Prefs.history(this);
             List<String> keys = new ArrayList<>();
-            java.util.Iterator<String> it = hist.keys();
-            while (it.hasNext()) keys.add(it.next());
-            Collections.sort(keys);
+            synchronized (Prefs.class) {
+                java.util.Iterator<String> it = hist.keys();
+                while (it.hasNext()) keys.add(it.next());
+                Collections.sort(keys);
+            }
             StringBuilder sb = new StringBuilder();
             sb.append("日期,耳机分钟,外放分钟,剂量Pa2h,剂量百分比,提醒次数\n");
             boolean child = Prefs.isChild(this);
@@ -1725,6 +1788,8 @@ public class MainActivity extends Activity {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint solid = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint grid = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private Shader barShader;
+        private int shaderH = -1;
 
         BarsView(android.content.Context c) {
             super(c);
@@ -1732,9 +1797,35 @@ public class MainActivity extends Activity {
         }
 
         void setData(double[] d) {
-            if (lastData != null && java.util.Arrays.equals(lastData, d)) return;
-            lastData = d == null ? null : d.clone();
+            if (d == null) return;
+            boolean first = lastData == null;
+            boolean pastSame = lastData != null && lastData.length == d.length;
+            if (pastSame) {
+                for (int i = 0; i < d.length - 1; i++) {
+                    if (lastData[i] != d[i]) {
+                        pastSame = false;
+                        break;
+                    }
+                }
+            }
+            lastData = d.clone();
             data = d;
+            if (first) {
+                animateIn();
+            } else if (pastSame) {
+                // 只有「今天」这一根在变：直接重绘，不重新播放生长动画
+                if (animator != null) {
+                    animator.cancel();
+                    animator = null;
+                }
+                grow = 1f;
+                invalidate();
+            } else {
+                animateIn();
+            }
+        }
+
+        private void animateIn() {
             if (animator != null) animator.cancel();
             animator = ValueAnimator.ofFloat(0f, 1f);
             animator.setDuration(520L);
@@ -1767,8 +1858,12 @@ public class MainActivity extends Activity {
                 canvas.drawLine(0, y, getWidth(), y, grid);
             }
 
-            paint.setShader(new LinearGradient(0, getHeight() - h, 0, getHeight(),
-                    ui.accent, (ui.accent & 0x00FFFFFF) | 0x55000000, Shader.TileMode.CLAMP));
+            if (barShader == null || shaderH != getHeight()) {
+                shaderH = getHeight();
+                barShader = new LinearGradient(0, getHeight() - h, 0, getHeight(),
+                        ui.accent, (ui.accent & 0x00FFFFFF) | 0x55000000, Shader.TileMode.CLAMP);
+                paint.setShader(barShader);
+            }
             solid.setColor(ui.line);
             float radius = Math.min(w / 2f, dp(4));
             for (int i = 0; i < data.length; i++) {
