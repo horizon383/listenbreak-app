@@ -41,6 +41,17 @@ python desktop\listenbreak_desktop.py
 - **不装也能用**：没有 winrt 时降级为读取输出峰值判断「是否在出声」，仍会计时和提醒，只是看不到曲目名。
 - 音量、静音状态、默认输出设备名称与峰值通过 CoreAudio（ctypes 调系统 COM）读取，不需要额外依赖。
 - 数据位置：`%APPDATA%\ListenBreak\state.json`；可用环境变量 `LISTENBREAK_HOME` 改到别的目录。
+- **免安装 exe**：发布包 `听歇电脑端-v0.5.0.zip` 内附带用 PyInstaller 打包的 `听歇.exe`（双击即可，不依赖本机 Python，已内置 winrt 媒体会话组件）；`启动听歇.bat` 会优先启动它，找不到时再回退到 Python 方式。自行重新打包：
+
+```sh
+pip install pyinstaller
+pyinstaller --noconfirm --clean --onefile --windowed --name ListenBreak ^
+  --icon desktop/assets/app.ico --add-data "desktop/assets;assets" ^
+  --hidden-import winrt.windows.media.control --hidden-import winrt.windows.foundation ^
+  --hidden-import winrt.windows.foundation.collections --hidden-import winrt.windows.storage.streams ^
+  --paths desktop desktop/listenbreak_desktop.py
+ren dist\ListenBreak.exe 听歇.exe
+```
 
 ### 电脑端说明
 
@@ -123,7 +134,9 @@ desktop/                    电脑端（Windows，Python 3 + tkinter）
   win_probe.py              媒体会话（SMTC）与 CoreAudio 采样
   listenbreak_desktop.py    tkinter 界面与提醒窗口
   ListenBreak.pyw           双击启动（无控制台）
-  启动听歇.bat              Windows 启动脚本
+  启动听歇.bat              启动脚本（优先 听歇.exe，其次 Python）
+  使用说明.txt              电脑端使用说明
+  assets/app.png, app.ico   窗口 / exe 图标
   requirements.txt          可选依赖（读取媒体会话）
   tests/test_core.py        核心逻辑单测
 LICENSE                     GPL-3.0 许可全文
